@@ -67,6 +67,53 @@
             }
             return value;
         }
+        function mountMobileAppointments() {
+            const panel = document.createElement('section');
+            panel.className = 'clinical-list';
+            panel.setAttribute('aria-labelledby', 'mobile-appointments-title');
+            panel.innerHTML = `
+                <h2 id="mobile-appointments-title">Solicitudes de cita desde la app</h2>
+                <p role="status" aria-live="polite"></p>
+                <div class="table-scroll" style="overflow-x:auto">
+                    <table><thead><tr><th>Folio</th><th>Solicitante</th><th>Teléfono</th><th>Fecha preferida</th><th>Estatus</th></tr></thead>
+                    <tbody></tbody></table>
+                </div>
+                <button type="button" class="button button--secondary">Anterior</button>
+                <button type="button" class="button button--secondary">Siguiente</button>
+                <button type="button" class="button button--secondary">Actualizar citas</button>`;
+            status.after(panel);
+            const info = panel.querySelector('p');
+            const body = panel.querySelector('tbody');
+            const [previous, next, refresh] = panel.querySelectorAll('button');
+            let offset = 0;
+            async function load(page) {
+                previous.disabled = next.disabled = refresh.disabled = true;
+                body.replaceChildren();
+                info.textContent = 'Cargando solicitudes…';
+                try {
+                    const url = `/api/citas-movil/bandeja/${kind}?offset=${page}`;
+                    const response = await root.fetch(url, {
+                        headers: {'Authorization': 'Bearer ' + token}, cache: 'no-store',
+                    });
+                    const value = await response.json();
+                    if (!response.ok) throw new Error(value.error || 'La bandeja no está disponible.');
+                    offset = page;
+                    for (const row of value.data) {
+                        const tr = body.insertRow();
+                        for (const item of [row.folio, row.nombre, row.telefono, row.fecha_preferida, row.estatus]) {
+                            tr.insertCell().textContent = item ?? '';
+                        }
+                    }
+                    info.textContent = value.data.length ? '' : 'No hay solicitudes en esta página.';
+                    next.disabled = !value.hasMore;
+                } catch (error) { info.textContent = error.message; }
+                finally { refresh.disabled = false; previous.disabled = offset === 0; }
+            }
+            previous.onclick = () => load(Math.max(0, offset - 50));
+            next.onclick = () => load(offset + 50);
+            refresh.onclick = () => load(0);
+            void load(0);
+        }
         function valuesOf(element) { return Object.fromEntries(new root.FormData(element)); }
         function newRecord() {
             selectedId = null;
@@ -175,6 +222,7 @@
                 canUpdate = data.update === true;
                 canCreate = data.create === true;
                 document.querySelector('#new-attention').disabled = !canCreate;
+                if (data.mobileAppointments === true) mountMobileAppointments();
                 newRecord(); await list();
             } catch (error) { message(error.message, true); }
         }

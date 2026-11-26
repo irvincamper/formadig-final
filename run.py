@@ -23,6 +23,7 @@ if os.name == 'nt':
 from flask import Flask, send_from_directory, redirect, jsonify, request
 from flask_cors import CORS
 from dotenv import load_dotenv
+from clinical.appointments import bp as mobile_appointments_bp
 
 # Cargar variables de entorno desde .env (si existe en desarrollo)
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'), override=False)
@@ -65,6 +66,9 @@ print("="*70)
 
 app = Flask(__name__, static_folder=SYSTEM_DIR, static_url_path='')
 CORS(app, resources={r"/api/*": {"origins": "*"}})
+
+app.config['MOBILE_APPOINTMENTS_ENABLED'] = os.getenv('MOBILE_APPOINTMENTS_ENABLED', '').lower() == 'true'
+app.register_blueprint(mobile_appointments_bp)
 
 # Configuración
 app.config['JSON_SORT_KEYS'] = False

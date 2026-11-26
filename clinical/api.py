@@ -81,6 +81,7 @@ def make_blueprint(kind):
     @bp.get('/capacidades')
     def capabilities():
         return jsonify(data={'read': True, 'create': creation_enabled(), 'update': updates_enabled(), 'delete': False,
+                             'mobileAppointments': current_app.config.get('MOBILE_APPOINTMENTS_ENABLED') is True,
                              'role': g.clinical_role, 'module': kind})
 
     @bp.route('/', methods=['POST'], strict_slashes=False)
