@@ -80,7 +80,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!response.ok) throw new Error(`Error ${response.status}`);
                 
                 const data = await response.json();
-                console.log("📡 Datos cargados del folio:", data);
                 console.log("📝 Llenando formulario con campos:");
                 
                 // Usar la función global setValue para llenar todos los campos
@@ -103,6 +102,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 
                 currentSelectedId = data.id;
+                renderDocumentosTraslado(data);
                 console.log("✅ Formulario poblado automáticamente desde URL");
             } catch (error) {
                 console.error("❌ Error cargando folio desde URL:", error);
@@ -489,23 +489,43 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function renderDocBtn(containerId, url, label) {
-        const cont = document.getElementById(containerId);
-        if (!cont) return;
-        if (url && url.trim()) {
-            cont.innerHTML = `<a href="${url}" target="_blank" rel="noopener noreferrer"
-                style="display:inline-flex; align-items:center; gap:0.4rem; padding:0.6rem 1.2rem;
-                background: linear-gradient(135deg, #0d9488, #0f766e); color:white;
-                border-radius:10px; font-weight:700; font-size:0.8rem;
-                box-shadow: 0 4px 10px rgba(13,148,136,0.2);
-                text-decoration:none; transition: all 0.2s;"
-                onmouseover="this.style.transform='translateY(-2px)'" 
-                onmouseout="this.style.transform='translateY(0)'">
-                📄 VER ${label || 'DOCUMENTO'}
-            </a>`;
-        } else {
-            cont.innerHTML = '<span style="font-size: 0.8rem; font-weight:600; color:#94a3b8;"><span style="opacity:0.6;">⚠️ No disponible</span></span>';
+    function renderDocBtn(containerId, value, label) {
+        const container = document.getElementById(containerId);
+        if (!container) return;
+
+        let url;
+        if (typeof value === 'string' && value.trim()) {
+            try {
+                const candidate = new URL(value);
+                if (candidate.protocol === 'https:' && !candidate.username && !candidate.password) {
+                    url = candidate;
+                }
+            } catch {
+                // Una referencia inválida se muestra como no disponible.
+            }
         }
+
+        if (!url) {
+            const message = document.createElement('span');
+            message.textContent = '⚠️ No disponible';
+            message.style.cssText = 'font-size:0.8rem;font-weight:600;color:#94a3b8';
+            container.replaceChildren(message);
+            return;
+        }
+
+        const link = document.createElement('a');
+        link.className = 'button button--primary';
+        link.href = url.href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = label;
+        container.replaceChildren(link);
+    }
+
+    function renderDocumentosTraslado(traslado) {
+        renderDocBtn('btnDocPacienteCont', traslado.url_doc_beneficiario, 'Ver INE del paciente');
+        renderDocBtn('btnDocAcompCont', traslado.url_doc_acompanante, 'Ver INE del acompañante');
+        renderDocBtn('btnDocCompDomCont', traslado.url_comprobante_domicilio, 'Ver comprobante de domicilio');
     }
 
     function renderTabla(records) {
@@ -553,7 +573,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 ? `<span style="font-weight:600; color:var(--color-primary);">${fechaRaw}</span>`
                 : '<span style="opacity:0.5; font-size:0.8rem;">Sin fecha</span>';
 
-            const tieneDocsBenef = t.url_doc_beneficiario ? `<a href="${t.url_doc_beneficiario}" target="_blank" title="Ver doc. beneficiario" style="margin-left:6px;">📄</a>` : '';
 
             tr.innerHTML = `
                 <td class="px-4 py-3 font-bold text-slate-800">
@@ -581,6 +600,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     tr.addEventListener('click', async () => {
                         try {
                             currentSelectedId = t.id;
+                            renderDocumentosTraslado(t);
                             document.querySelectorAll('#listaRegistros tr').forEach(row => row.classList.remove('selected-row-v3'));
                             tr.classList.add('selected-row-v3');
                             
@@ -634,8 +654,6 @@ document.addEventListener('DOMContentLoaded', () => {
                             setVal('referencias', '');
                             
                             // ════════════════════════════════════════════════════════════════════════
-                            // 🕵️ CHIVATO: Esto imprimirá en la consola los datos exactos del paciente
-                            console.log("👉 Datos que llegan de la BD para este paciente:", t);
 
                             // ════════════════════════════════════════════════════════════════════════
                             // ════════════════════════════════════════════════════════════════════════
@@ -689,9 +707,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     // ════════════════════════════════════════════════════════════════════════
                     // PESTAÑA 4: DOCS (Evidencias fotográficas/PDF)
                     // ════════════════════════════════════════════════════════════════════════
-                    renderDocBtn('btnDocPacienteCont', t.url_doc_beneficiario || null, 'DOCUMENTO');
-                    renderDocBtn('btnDocAcompCont', t.url_doc_acompanante || null, 'DOCUMENTO');
-                    renderDocBtn('btnDocCompDomCont', t.url_comprobante_domicilio || null, 'DOMICILIO');
                     
                     // ════════════════════════════════════════════════════════════════════════
                     // AUTOMATIZACIONES
