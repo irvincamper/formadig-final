@@ -1,11 +1,13 @@
 """Solicitudes de cita de ciudadanos y su proyección para el personal del DIF."""
+import base64
+import binascii
 from datetime import date, datetime, timezone
 import os
 import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from flask import Blueprint, current_app, g, jsonify, request
+from flask import Response, Blueprint, current_app, g, jsonify, request
 import requests
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, UnsupportedMediaType
 
@@ -32,7 +34,7 @@ def invalid_payload():
 
 def appointment_values(body):
     if (not isinstance(body, dict) or set(body) != {'id', 'service', 'values', 'documents'}
-            or body['documents'] != [] or not isinstance(body['service'], str)
+            or not isinstance(body['service'], str)
             or body['service'] not in MODULE_ROLES):
         raise invalid_payload()
     appointment_id = uuid_value(body['id'], 'id')
@@ -52,6 +54,30 @@ def appointment_values(body):
     return appointment_id, body['service'], values
 
 
+def validated_pdf(documents):
+    if documents == []:
+        return None
+    error = ClinicalError('INVALID_PDF', 'Adjunta un PDF válido de hasta 3 MB.', 422)
+    if not isinstance(documents, list) or len(documents) != 1:
+        raise error
+    item = documents[0]
+    if not isinstance(item, dict) or set(item) != {'name', 'mimeType', 'base64'}:
+        raise error
+    name, encoded = item['name'], item['base64']
+    if (item['mimeType'] != 'application/pdf' or not isinstance(name, str)
+            or not 5 <= len(name) <= 120 or not name.lower().endswith('.pdf')
+            or '/' in name or chr(92) in name or any(ord(char) < 32 for char in name)
+            or not isinstance(encoded, str) or len(encoded) > 4 * 1024 * 1024):
+        raise error
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise error from None
+    if not content.startswith(b'%PDF-') or not content.rstrip().endswith(b'%%EOF'):
+        raise error
+    return item
+
+
 def service_key_headers(key):
     if key.startswith('sb_secret_'):
         return {'apikey': key}
@@ -64,7 +90,7 @@ class AppointmentStore:
     def __init__(self, transport=None):
         self.transport = transport or requests
 
-    def call(self, config_prefix, path, params, row=None):
+    def call(self, config_prefix, path, params, row=None, method=None):
         url = os.getenv(config_prefix + '_URL', '').rstrip('/')
         key = os.getenv(config_prefix + '_SERVICE_ROLE_KEY', '')
         parsed = urlsplit(url)
@@ -73,9 +99,10 @@ class AppointmentStore:
             raise ClinicalError('SYNC_UNAVAILABLE', 'El envío de citas todavía no está disponible.', 503)
         headers = service_key_headers(key)
         if row is not None:
-            headers['Prefer'] = 'resolution=ignore-duplicates,return=representation'
+            headers['Prefer'] = ('return=representation' if method == 'PATCH'
+                                 else 'resolution=ignore-duplicates,return=representation')
         try:
-            result = self.transport.request('GET' if row is None else 'POST', url + path, headers=headers,
+            result = self.transport.request(method or ('GET' if row is None else 'POST'), url + path, headers=headers,
                                             params=params, json=row, timeout=(3, 8), allow_redirects=False)
             result.raise_for_status()
             if not 200 <= result.status_code < 300:
@@ -100,9 +127,9 @@ class AppointmentStore:
         rows = self.call('MOBILE_DOCUMENTS_SUPABASE', DOCUMENTS, {
             'id': 'in.(' + ','.join(appointment_ids) + ')',
             'usuario_id': f'eq.{user_id}', 'tipo_tramite': f'eq.{module}',
-            'select': 'id,documento', 'limit': str(len(appointment_ids)),
+            'select': 'id,values:documento->values', 'limit': str(len(appointment_ids)),
         })
-        return {row['id']: row['documento'] for row in rows}
+        return {row['id']: {'values': row['values']} for row in rows}
 
     def add_document(self, user_id, module, appointment_id, document):
         self.call('MOBILE_DOCUMENTS_SUPABASE', DOCUMENTS, {'on_conflict': 'id'}, {
@@ -192,8 +219,10 @@ def store():
 @bp.post('/solicitudes')
 def create_appointment():
     user_id = subject_for_mobile()
-    request.max_content_length = 8192
-    appointment_id, module, values = appointment_values(request.get_json())
+    request.max_content_length = 4 * 1024 * 1024 + 8192
+    body = request.get_json()
+    appointment_id, module, values = appointment_values(body)
+    attachment = validated_pdf(body['documents'])
     if request.headers.get('Idempotency-Key') != appointment_id:
         raise invalid_payload()
     storage = store()
@@ -204,8 +233,9 @@ def create_appointment():
             raise invalid_payload()
         document = storage.add_document(user_id, module, appointment_id, {
             'values': values, 'createdAt': datetime.now(timezone.utc).isoformat(),
+            'attachment': attachment,
         })
-    if document is None or document.get('values') != values:
+    if document is None or document.get('values') != values or document.get('attachment') != attachment:
         raise ClinicalError('CONFLICT', 'La solicitud no coincide con el folio original.', 409)
     storage.add_projection(user_id, module, appointment_id, document)
     rows = read_projections(g.appointment_repo, module, user_id, appointment_id)
@@ -237,14 +267,70 @@ def own_appointments(module):
     return jsonify(data=result, hasMore=len(rows) > 50)
 
 
-@bp.get('/bandeja/<module>')
-def staff_appointments(module):
+def authorize_staff(module):
     identity = g.appointment_identity
-    profile = g.appointment_repo.profile(identity['id'])
-    role = trusted_role(identity, profile)
+    role = trusted_role(identity, g.appointment_repo.profile(identity['id']))
     if module not in MODULE_ROLES or role not in ('admin', MODULE_ROLES[module]):
         raise ClinicalError('FORBIDDEN', 'No tienes autorización para esta bandeja.', 403)
+
+
+def staff_row(row):
+    return {key: row[key] for key in ('id', 'nombre', 'telefono', 'fecha_preferida', 'estatus', 'creado_en')} | {
+        'folio': folio(row['modulo'], row['id']),
+    }
+
+
+@bp.get('/bandeja/<module>')
+def staff_appointments(module):
+    authorize_staff(module)
     rows = read_projections(g.appointment_repo, module, offset=page_offset())
-    result = [{key: row[key] for key in ('nombre', 'telefono', 'fecha_preferida', 'estatus')}
-              | {'folio': folio(module, row['id'])} for row in rows[:50]]
-    return jsonify(data=result, hasMore=len(rows) > 50)
+    return jsonify(data=[staff_row(row) for row in rows[:50]], hasMore=len(rows) > 50)
+
+
+def staff_record(module, appointment_id):
+    authorize_staff(module)
+    appointment_id = uuid_value(appointment_id, 'id')
+    rows = read_projections(g.appointment_repo, module, appointment_id=appointment_id)
+    if not rows:
+        raise ClinicalError('NOT_FOUND', 'No se encontró la solicitud.', 404)
+    row = rows[0]
+    document = store().get_document(row['usuario_id'], module, appointment_id)
+    if document is None:
+        raise ClinicalError('SYNC_UNAVAILABLE', 'El expediente no está disponible temporalmente.', 503)
+    return row, document
+
+
+@bp.route('/bandeja/<module>/<appointment_id>', methods=['GET', 'PATCH'])
+def staff_detail(module, appointment_id):
+    row, document = staff_record(module, appointment_id)
+    if request.method == 'PATCH':
+        request.max_content_length = 1024
+        body = request.get_json()
+        if not isinstance(body, dict) or set(body) != {'estatus'} or body['estatus'] not in ('aceptada', 'rechazada'):
+            raise invalid_payload()
+        status = body['estatus']
+        if row['estatus'] != status:
+            updated = store().call('SUPABASE', APPOINTMENTS, {
+                'id': 'eq.' + row['id'], 'modulo': 'eq.' + module, 'estatus': 'eq.pendiente',
+            }, {'estatus': status}, method='PATCH')
+            if not updated:
+                raise ClinicalError('CONFLICT', 'La solicitud ya fue resuelta. Actualiza la bandeja.', 409)
+            row = updated[0]
+    attachment = document.get('attachment')
+    return jsonify(staff_row(row) | {
+        'motivo': document['values']['motivo'],
+        'documents': [{key: attachment[key] for key in ('name', 'mimeType')}] if attachment else [],
+    })
+
+
+@bp.get('/bandeja/<module>/<appointment_id>/documento')
+def staff_pdf(module, appointment_id):
+    _, document = staff_record(module, appointment_id)
+    attachment = document.get('attachment')
+    if not attachment:
+        raise ClinicalError('NOT_FOUND', 'La solicitud no tiene un PDF.', 404)
+    attachment = validated_pdf([attachment])
+    return Response(base64.b64decode(attachment['base64']), mimetype='application/pdf', headers={
+        'Content-Disposition': 'inline; filename="solicitud.pdf"',
+        'X-Content-Type-Options': 'nosniff',
+    })

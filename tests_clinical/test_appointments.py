@@ -1,3 +1,4 @@
+import base64
 import json
 import unittest
 from unittest.mock import patch
@@ -32,6 +33,11 @@ class FakePostgrest:
             rows.setdefault(json['id'], json)
         else:
             result = self.filtered(rows.values(), params)
+            if method == 'PATCH':
+                for row in result:
+                    row.update(json)
+        if dict(params).get('select') == 'id,values:documento->values':
+            result = [dict(id=row['id'], values=row['documento']['values']) for row in result]
         response = requests.Response()
         response.status_code = 200
         response._content = self.encode(result)
@@ -92,16 +98,31 @@ class AppointmentsTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def post(self, module, id=RECORD, token='citizen', **changes):
+    def post(self, module, id=RECORD, token='citizen', documents=None, **changes):
         values = dict(nombre='Nombre ficticio', telefono='5555555555',
                       fecha_preferida='2099-01-10', motivo='Motivo ficticio y privado')
         values.update(changes)
         return self.client.post('/api/citas-movil/solicitudes',
                                 headers={'Authorization': f'Bearer {token}', 'Idempotency-Key': id},
-                                json=dict(id=id, service=module, values=values, documents=[]))
+                                json=dict(id=id, service=module, values=values, documents=documents or []))
 
     def get(self, path, token):
         return self.client.get('/api/citas-movil/' + path, headers={'Authorization': f'Bearer {token}'})
+
+    def test_pdf_requires_valid_signature_and_staff_access(self):
+        pdf = b'%PDF-1.4\n%%EOF\n'
+        attachment = dict(name='respaldo.pdf', mimeType='application/pdf',
+                          base64=base64.b64encode(pdf).decode())
+        self.assertEqual(self.post('dentista', documents=[dict(attachment, base64='aGVsbG8=')]).status_code, 422)
+        self.assertEqual(self.post('dentista', documents=[attachment]).status_code, 201)
+        path = 'bandeja/dentista/' + RECORD
+        self.assertEqual(self.get(path, 'dentista').json['documents'],
+                         [dict(name='respaldo.pdf', mimeType='application/pdf')])
+        response = self.get(path + '/documento', 'dentista')
+        self.assertEqual(response.mimetype, 'application/pdf')
+        self.assertEqual(response.data, pdf)
+        self.assertEqual(self.get(path + '/documento', 'psicologo').status_code, 403)
+        self.assertEqual(self.get(path + '/documento', 'citizen').status_code, 403)
 
     def test_both_modules_are_visible_in_the_correct_inbox(self):
         for service, record, staff, prefix in [('psicologia', RECORD, 'psicologo', 'PS'),
@@ -115,13 +136,22 @@ class AppointmentsTest(unittest.TestCase):
             inbox = self.get('bandeja/' + service, staff)
             self.assertEqual(inbox.status_code, 200)
             self.assertEqual(inbox.json['data'][0], dict(
-                folio=saved.json['folio'], nombre='Nombre ficticio', telefono='5555555555',
+                id=record, creado_en=saved.json['createdAt'], folio=saved.json['folio'], nombre='Nombre ficticio', telefono='5555555555',
                 fecha_preferida='2099-01-10', estatus='pendiente',
             ))
             wrong_area = 'dentista' if staff == 'psicologo' else 'psicologo'
             self.assertEqual(self.get('bandeja/' + service, wrong_area).status_code, 403)
             self.assertEqual(self.get('bandeja/' + service, 'citizen').status_code, 403)
             self.assertNotIn('motivo', self.db.tables[APPOINTMENTS][record])
+            detail_path = 'bandeja/' + service + '/' + record
+            self.assertEqual(self.get(detail_path, staff).json['motivo'], 'Motivo ficticio y privado')
+            self.assertEqual(self.get(detail_path, wrong_area).status_code, 403)
+            endpoint = '/api/citas-movil/' + detail_path
+            headers = {'Authorization': 'Bearer ' + staff}
+            resolved = self.client.patch(endpoint, headers=headers, json={'estatus': 'aceptada'})
+            self.assertEqual(resolved.status_code, 200)
+            self.assertEqual(self.get('solicitudes/' + service, 'citizen').json['data'][0]['status'], 'aceptada')
+            self.assertEqual(self.client.patch(endpoint, headers=headers, json={'estatus': 'rechazada'}).status_code, 409)
             self.assertEqual(self.db.tables[DOCUMENTS][record]['documento']['values']['motivo'],
                              'Motivo ficticio y privado')
 

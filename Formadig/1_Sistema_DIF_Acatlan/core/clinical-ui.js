@@ -38,16 +38,7 @@
     }
     function mount(kind) {
         const document = root.document;
-        const form = document.querySelector('#attention-form');
-        const search = document.querySelector('#search-form');
         const status = document.querySelector('#status');
-        const results = document.querySelector('#results');
-        const detail = document.querySelector('#detail');
-        const submit = form.querySelector('[type=submit]');
-        const controls = Array.from(form.elements);
-        let selectedId = null, originalRow = null, canUpdate = false, canCreate = false, offset = 0, hasMore = false, historyPatient = null;
-        let listSequence = 0, detailSequence = 0;
-        let busy = false;
         const token = root.localStorage.getItem('supabase_token');
         const api = '/api/' + kind;
         function message(text, error = false) {
@@ -68,162 +59,256 @@
             return value;
         }
         function mountMobileAppointments() {
-            const panel = document.createElement('section');
-            panel.className = 'clinical-list';
-            panel.setAttribute('aria-labelledby', 'mobile-appointments-title');
+            const panel = document.createElement('div');
+            panel.id = 'mobile-appointments';
+            panel.className = 'clinical-grid mobile-appointments';
             panel.innerHTML = `
-                <h2 id="mobile-appointments-title">Solicitudes de cita desde la app</h2>
-                <p role="status" aria-live="polite"></p>
-                <div class="table-scroll" style="overflow-x:auto">
-                    <table><thead><tr><th>Folio</th><th>Solicitante</th><th>Teléfono</th><th>Fecha preferida</th><th>Estatus</th></tr></thead>
-                    <tbody></tbody></table>
-                </div>
-                <button type="button" class="button button--secondary">Anterior</button>
-                <button type="button" class="button button--secondary">Siguiente</button>
-                <button type="button" class="button button--secondary">Actualizar citas</button>`;
-            status.after(panel);
-            const info = panel.querySelector('p');
+                <section class="clinical-list" aria-labelledby="mobile-appointments-title">
+                    <div class="section-head"><h2 id="mobile-appointments-title">Solicitudes de la app</h2></div>
+                    <p class="appointment-message" data-list-message role="status"></p>
+                    <div class="table-scroll">
+                        <table aria-labelledby="mobile-appointments-title">
+                            <thead><tr><th scope="col">Folio</th><th scope="col">Solicitante</th><th scope="col">Teléfono</th><th scope="col">Fecha preferida</th><th scope="col">Estatus</th></tr></thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                    <div class="pagination-controls">
+                        <button type="button" class="button button--secondary" data-page-previous>Anterior</button>
+                        <button type="button" class="button button--secondary" data-page-next>Siguiente</button>
+                        <button type="button" class="button button--secondary" data-page-refresh>Actualizar citas</button>
+                    </div>
+                </section>
+                <section class="clinical-detail" aria-labelledby="mobile-appointment-detail-title">
+                    <div class="section-head"><h2 id="mobile-appointment-detail-title" tabindex="-1">Procesar expediente</h2></div>
+                    <p class="appointment-message" data-detail-message role="status">Selecciona un folio de Solicitudes de la app. Si está pendiente, aquí puedes aceptarlo o rechazarlo.</p>
+                    <div data-appointment-detail></div>
+                    <div class="appointment-actions" data-appointment-actions hidden>
+                        <button type="button" class="button button--primary" data-appointment-accept>Aceptar solicitud</button>
+                        <button type="button" class="button button--danger" data-appointment-reject>Rechazar solicitud</button>
+                    </div>
+                </section>`;
+            status.replaceWith(panel);
+            const listMessage = panel.querySelector('[data-list-message]');
+            const detailMessage = panel.querySelector('[data-detail-message]');
+            const detailTitle = panel.querySelector('#mobile-appointment-detail-title');
+            const fields = panel.querySelector('[data-appointment-detail]');
+            const actions = panel.querySelector('[data-appointment-actions]');
             const body = panel.querySelector('tbody');
-            const [previous, next, refresh] = panel.querySelectorAll('button');
-            let offset = 0;
-            async function load(page) {
-                previous.disabled = next.disabled = refresh.disabled = true;
-                body.replaceChildren();
-                info.textContent = 'Cargando solicitudes…';
-                try {
-                    const url = `/api/citas-movil/bandeja/${kind}?offset=${page}`;
-                    const response = await root.fetch(url, {
-                        headers: {'Authorization': 'Bearer ' + token}, cache: 'no-store',
-                    });
-                    const value = await response.json();
-                    if (!response.ok) throw new Error(value.error || 'La bandeja no está disponible.');
-                    offset = page;
-                    for (const row of value.data) {
-                        const tr = body.insertRow();
-                        for (const item of [row.folio, row.nombre, row.telefono, row.fecha_preferida, row.estatus]) {
-                            tr.insertCell().textContent = item ?? '';
-                        }
-                    }
-                    info.textContent = value.data.length ? '' : 'No hay solicitudes en esta página.';
-                    next.disabled = !value.hasMore;
-                } catch (error) { info.textContent = error.message; }
-                finally { refresh.disabled = false; previous.disabled = offset === 0; }
+            const previous = panel.querySelector('[data-page-previous]');
+            const next = panel.querySelector('[data-page-next]');
+            const refresh = panel.querySelector('[data-page-refresh]');
+            const accept = panel.querySelector('[data-appointment-accept]');
+            const reject = panel.querySelector('[data-appointment-reject]');
+            const mailbox = `/api/citas-movil/bandeja/${kind}`;
+            const statuses = {pendiente: 'Pendiente', aceptada: 'Aceptada', rechazada: 'Rechazada'};
+            const detailsPath = id => `${mailbox}/${encodeURIComponent(id)}`;
+            let offset = 0, more = false, currentList = [], selection = null;
+            let detailRequest = 0, listBusy = false, decisionBusy = false;
+
+            function report(element, text, error = false) {
+                element.textContent = text;
+                element.dataset.error = String(error);
             }
-            previous.onclick = () => load(Math.max(0, offset - 50));
-            next.onclick = () => load(offset + 50);
-            refresh.onclick = () => load(0);
+            function syncButtons() {
+                const lock = listBusy || decisionBusy;
+                previous.disabled = lock || offset === 0;
+                next.disabled = lock || !more;
+                refresh.disabled = lock;
+                accept.disabled = reject.disabled = lock;
+                for (const btn of body.querySelectorAll('[data-appointment-id]')) {
+                    btn.disabled = lock;
+                    if (btn.dataset.appointmentId === selection?.id) btn.setAttribute('aria-current', 'true');
+                    else btn.removeAttribute('aria-current');
+                }
+            }
+            async function appointmentRequest(url, options = {}) {
+                const response = await root.fetch(url, {
+                    ...options,
+                    headers: {'Authorization': 'Bearer ' + token, ...options.headers},
+                    cache: 'no-store',
+                });
+                if (!response.ok) {
+                    const error = await response.json().catch(() => ({}));
+                    throw new Error(error.error || 'No se pudo completar la solicitud.');
+                }
+                return response;
+            }
+            function renderList() {
+                body.replaceChildren();
+                for (const row of currentList) {
+                    const tr = body.insertRow();
+                    const folio = tr.insertCell();
+                    if (row.id) {
+                        const button = document.createElement('button');
+                        button.type = 'button';
+                        button.textContent = row.folio;
+                        button.dataset.appointmentId = row.id;
+                        button.addEventListener('click', () => {
+                            detailTitle.focus({preventScroll: true});
+                            if (root.matchMedia('(max-width: 1100px)').matches) detailTitle.scrollIntoView({block: 'start'});
+                            void loadDetail(row);
+                        });
+                        folio.append(button);
+                    } else folio.textContent = row.folio;
+                    for (const item of [row.nombre, row.telefono, row.fecha_preferida, statuses[row.estatus]]) {
+                        tr.insertCell().textContent = item || 'Sin dato';
+                    }
+                }
+                syncButtons();
+            }
+            async function openDocument(id) {
+                const viewer = root.open('about:blank', '_blank');
+                if (!viewer) {
+                    report(detailMessage, 'Permite las ventanas emergentes para ver el PDF.', true);
+                    return;
+                }
+                viewer.opener = null;
+                try {
+                    const response = await appointmentRequest(detailsPath(id) + '/documento');
+                    if (!/^application\/pdf(?:;|$)/i.test(response.headers.get('Content-Type') || '')) {
+                        throw new Error('El documento recibido no es un PDF.');
+                    }
+                    const blob = await response.blob();
+                    if (viewer.closed) return;
+                    const url = root.URL.createObjectURL(blob);
+                    viewer.location.replace(url);
+                    root.setTimeout(() => root.URL.revokeObjectURL(url), 60_000);
+                } catch (error) {
+                    viewer.close();
+                    if (selection?.id === id) report(detailMessage, error.message, true);
+                }
+            }
+            function renderDetail(row) {
+                fields.replaceChildren();
+                const details = document.createElement('dl');
+                details.className = 'appointment-fields';
+                const created = row.creado_en && new Date(row.creado_en);
+                const createdLabel = created && !Number.isNaN(created.getTime())
+                    ? created.toLocaleString('es-MX', {dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Mexico_City'})
+                    : '';
+                for (const [label, value] of [
+                    ['Folio', row.folio],
+                    ['Estatus', statuses[row.estatus]],
+                    ['Solicitante', row.nombre],
+                    ['Teléfono', row.telefono],
+                    ['Fecha preferida', row.fecha_preferida],
+                    ['Recibida el', createdLabel],
+                    ['Motivo de la solicitud', row.motivo],
+                ]) {
+                    const title = document.createElement('dt');
+                    const valueNode = document.createElement('dd');
+                    title.textContent = label;
+                    valueNode.textContent = value || 'Sin dato';
+                    details.append(title, valueNode);
+                }
+                const heading = document.createElement('h3');
+                heading.textContent = 'Documentación';
+                fields.append(details, heading);
+                const pdf = row.documents?.find(file => file.mimeType === 'application/pdf');
+                if (pdf) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'button button--secondary';
+                    button.textContent = `Ver PDF · ${pdf.name}`;
+                    button.addEventListener('click', () => void openDocument(row.id));
+                    fields.append(button);
+                } else {
+                    const empty = document.createElement('p');
+                    empty.textContent = 'La solicitud no tiene documentos adjuntos.';
+                    fields.append(empty);
+                }
+                actions.hidden = row.estatus !== 'pendiente';
+                syncButtons();
+            }
+            async function loadDetail(row) {
+                const sequence = ++detailRequest;
+                selection = {id: row.id, row: null};
+                fields.replaceChildren();
+                actions.hidden = true;
+                syncButtons();
+                report(detailMessage, 'Cargando expediente…');
+                try {
+                    const response = await appointmentRequest(detailsPath(row.id));
+                    const record = await response.json();
+                    if (sequence !== detailRequest) return;
+                    if (record.id !== row.id) throw new Error('El servidor devolvió un expediente distinto.');
+                    selection.row = record;
+                    renderDetail(record);
+                    report(detailMessage, '');
+                } catch (error) {
+                    if (sequence === detailRequest) report(detailMessage, error.message, true);
+                }
+            }
+            async function load(page) {
+                if (listBusy || decisionBusy) return;
+                listBusy = true;
+                syncButtons();
+                report(listMessage, 'Cargando solicitudes…');
+                try {
+                    const response = await appointmentRequest(`${mailbox}?offset=${page}`);
+                    const {data, hasMore} = await response.json();
+                    if (!Array.isArray(data)) throw new Error('La bandeja devolvió una respuesta inválida.');
+                    offset = page;
+                    currentList = data;
+                    more = hasMore;
+                    const selected = selection && data.find(row => row.id === selection.id);
+                    if (selected) void loadDetail(selected);
+                    else {
+                        ++detailRequest;
+                        selection = null;
+                        fields.replaceChildren();
+                        actions.hidden = true;
+                        report(detailMessage, 'Selecciona un folio de Solicitudes de la app. Si está pendiente, aquí puedes aceptarlo o rechazarlo.');
+                    }
+                    renderList();
+                    report(listMessage, data.length ? '' : 'No hay solicitudes en esta página.');
+                } catch (error) {
+                    report(listMessage, error.message, true);
+                } finally {
+                    listBusy = false;
+                    syncButtons();
+                }
+            }
+            async function decide(estatus) {
+                const row = selection?.row;
+                if (decisionBusy || listBusy || row?.estatus !== 'pendiente') return;
+                const action = estatus === 'aceptada' ? 'aceptar' : 'rechazar';
+                if (!root.confirm(`¿Confirmas que deseas ${action} la solicitud ${row.folio}?`)) return;
+                decisionBusy = true;
+                syncButtons();
+                report(detailMessage, 'Guardando decisión…');
+                try {
+                    await appointmentRequest(detailsPath(row.id), {
+                        method: 'PATCH',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({estatus}),
+                    });
+                    selection.row = {...row, estatus};
+                    currentList = currentList.map(item => item.id === row.id ? {...item, estatus} : item);
+                    renderDetail(selection.row);
+                    renderList();
+                    detailTitle.focus({preventScroll: true});
+                    report(detailMessage, `Solicitud ${estatus}.`);
+                } catch (error) {
+                    report(detailMessage, error.message, true);
+                } finally {
+                    decisionBusy = false;
+                    syncButtons();
+                }
+            }
+            accept.addEventListener('click', () => void decide('aceptada'));
+            reject.addEventListener('click', () => void decide('rechazada'));
+            previous.addEventListener('click', () => void load(Math.max(0, offset - 50)));
+            next.addEventListener('click', () => void load(offset + 50));
+            refresh.addEventListener('click', () => void load(offset));
             void load(0);
         }
-        function valuesOf(element) { return Object.fromEntries(new root.FormData(element)); }
-        function newRecord() {
-            selectedId = null;
-            originalRow = null;
-            ++detailSequence;
-            form.reset();
-            controls.forEach(el => { el.disabled = !canCreate; });
-            submit.textContent = canCreate ? 'Registrar atención sintética' : 'Registro bloqueado por permisos';
-            detail.textContent = 'Selecciona una atención o utiliza el registro sintético local si está habilitado.';
-        }
-        async function loadDetail(id) {
-            const seq = ++detailSequence;
-            try {
-                const {data} = await request('/' + encodeURIComponent(id));
-                if (seq !== detailSequence) return;
-                selectedId = data.id;
-                originalRow = data;
-                controls.forEach(el => {
-                    if (el.name) el.value = el.name === schemas[kind].date ? localDate(data[el.name]) : (data[el.name] ?? '');
-                    el.disabled = !canUpdate || el.name === 'paciente_id';
-                });
-                submit.textContent = canUpdate ? 'Guardar edición' : 'Edición pendiente de permisos RLS';
-                detail.textContent = JSON.stringify(data, null, 2);
-                message(canUpdate ? 'Detalle cargado. Puedes actualizar el seguimiento.' : 'Detalle cargado. Seguimiento bloqueado hasta aprobar RLS.');
-            } catch (error) { if (seq === detailSequence) message(error.message, true); }
-        }
-        async function list() {
-            const seq = ++listSequence;
-            document.querySelector('#previous').disabled = true;
-            document.querySelector('#next').disabled = true;
-            const params = new root.URLSearchParams();
-            for (const [key, value] of Object.entries(valuesOf(search))) {
-                if (value.trim()) params.set(key, value.trim());
-            }
-            params.set('offset', String(offset));
-            params.set('limit', '25');
-            const path = historyPatient ? '/pacientes/' + encodeURIComponent(historyPatient) + '/historial' : '/';
-            try {
-                const value = await request(path + '?' + params);
-                if (seq !== listSequence) return;
-                results.replaceChildren();
-                value.data.forEach(row => {
-                    const tr = document.createElement('tr');
-                    [row.paciente?.nombre_completo || row.paciente_id, row[schemas[kind].date], row.motivo_consulta].forEach(value => {
-                        const td = document.createElement('td');
-                        td.textContent = value ?? '';
-                        tr.append(td);
-                    });
-                    const td = document.createElement('td');
-                    const button = document.createElement('button');
-                    button.type = 'button'; button.className = 'button button--secondary'; button.textContent = 'Ver detalle';
-                    button.addEventListener('click', () => loadDetail(row.id));
-                    td.append(button); tr.append(td); results.append(tr);
-                });
-                hasMore = value.pagination.has_more;
-                document.querySelector('#previous').disabled = offset === 0;
-                document.querySelector('#next').disabled = !hasMore;
-                message((historyPatient ? 'Historial: ' : '') + value.data.length + ' atenciones. Página ' + (offset / 25 + 1));
-            } catch (error) {
-                if (seq === listSequence) {
-                    results.replaceChildren(); hasMore = false;
-                    document.querySelector('#previous').disabled = true;
-                    document.querySelector('#next').disabled = true;
-                    message(error.message, true);
-                }
-            }
-        }
-        search.addEventListener('submit', event => { event.preventDefault(); historyPatient = null; offset = 0; list(); });
-        let searchTimer;
-        search.elements.q.addEventListener('input', () => {
-            root.clearTimeout(searchTimer);
-            searchTimer = root.setTimeout(() => { historyPatient = null; offset = 0; list(); }, 250);
-        });
-        document.querySelector('#new-attention').addEventListener('click', newRecord);
-        document.querySelector('#history').addEventListener('click', () => {
-            const patient = search.elements.paciente_id.value.trim();
-            if (!patient) return message('Indica el UUID del paciente para consultar su historial.', true);
-            historyPatient = patient; offset = 0; list();
-        });
-        document.querySelector('#previous').addEventListener('click', () => { if (offset > 0) { offset -= 25; list(); } });
-        document.querySelector('#next').addEventListener('click', () => { if (hasMore) { offset += 25; list(); } });
-        form.addEventListener('submit', async event => {
-            event.preventDefault();
-            if (busy || (selectedId ? !canUpdate : !canCreate)) return;
-            busy = true; submit.disabled = true;
-            try {
-                const values = valuesOf(form);
-                const payload = selectedId ? serializeUpdate(kind, values, originalRow) : serialize(kind, values);
-                if (selectedId) {
-                    // Preservar segundos y campos históricos si el formulario no los cambió.
-                    if (!Object.keys(payload).length) { message('No hay cambios para guardar.'); return; }
-                }
-                const path = selectedId ? '/' + encodeURIComponent(selectedId) : '/';
-                const value = await request(path, {method: selectedId ? 'PATCH' : 'POST', body: JSON.stringify(payload)});
-                newRecord();
-                await list();
-                message(value.message);
-            } catch (error) { message(error.message, true); }
-            finally { busy = false; submit.disabled = selectedId ? !canUpdate : !canCreate; }
-        });
         async function start() {
-            controls.forEach(el => { el.disabled = true; });
             if (!token) { message('Inicia sesión en FORMADIG para acceder.', true); return; }
             try {
                 const {data} = await request('/capacidades');
-                canUpdate = data.update === true;
-                canCreate = data.create === true;
-                document.querySelector('#new-attention').disabled = !canCreate;
                 if (data.mobileAppointments === true) mountMobileAppointments();
-                newRecord(); await list();
+                else message('La bandeja de solicitudes no está habilitada en este servidor.', true);
             } catch (error) { message(error.message, true); }
         }
         if (root.UI) root.UI.setupHeader(kind === 'psicologia' ? 'Psicología' : 'Dentista');

@@ -156,6 +156,71 @@
     min-width: 0;
 }
 
+.clinical-module-links, .appointment-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+.clinical-module-links {
+    margin-bottom: 1.5rem;
+}
+
+.appointment-actions {
+    margin-top: 1.5rem;
+}
+
+.appointment-actions[hidden] {
+    display: none;
+}
+
+#mobile-appointments, #mobile-appointment-detail-title, #search-title {
+    scroll-margin-top: 5.5rem;
+}
+
+.mobile-appointments .pagination-controls {
+    flex-wrap: wrap;
+}
+
+.mobile-appointments td, .mobile-appointments th {
+    padding-inline: 0.75rem;
+}
+
+.mobile-appointments tbody button[aria-current="true"] {
+    background: var(--clinical-primary);
+    color: #ffffff;
+}
+
+.appointment-message {
+    color: var(--clinical-text-muted);
+    margin-bottom: 1rem;
+}
+
+.appointment-message:empty {
+    margin: 0;
+}
+
+.appointment-message[data-error="true"] {
+    color: #991b1b;
+}
+
+.appointment-fields {
+    display: grid;
+    grid-template-columns: minmax(6rem, 1fr) minmax(0, 1.5fr);
+    gap: 0.75rem;
+    margin: 0 0 1.5rem;
+}
+
+.appointment-fields dt {
+    font-weight: 700;
+}
+
+.appointment-fields dd {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
 /* ── Tarjetas Seccionales (Homologadas a premium-card) ───────────────────── */
 .workspace-content section,
 .clinical-grid section {
